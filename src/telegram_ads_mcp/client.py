@@ -406,6 +406,47 @@ class TelegramAdsClient:
                 "targets_readonly": True,
             }
 
+    async def get_ad_decline_reason(self, ad_id: int) -> dict[str, Any]:
+        """Parse decline reason from a declined ad page."""
+        async with self._lock:
+            page = await self._goto(f"/account/ad/{ad_id}")
+            await page.wait_for_timeout(500)
+
+            # Try common decline message containers
+            reason = None
+            for selector in (
+                ".pr-alert--error",
+                "[class*='decline']",
+                "[class*='reject']",
+                ".alert.alert-danger",
+                ".alert-danger",
+                ".banner--error",
+                "[class*='banner']",
+            ):
+                loc = page.locator(selector)
+                if await loc.count() > 0:
+                    text = (await loc.first.inner_text()).strip()
+                    if text:
+                        reason = text
+                        break
+
+            # Fallback: scan body for anything between "Declined" and next section
+            if not reason:
+                body = await page.locator("body").inner_text()
+                lines = [l.strip() for l in body.split("\n") if l.strip()]
+                for i, line in enumerate(lines):
+                    if "Declined" in line or "declined" in line.lower():
+                        # Grab next 1-3 lines as the reason
+                        next_lines = lines[i + 1 : i + 4]
+                        reason = " ".join(next_lines) if next_lines else line
+                        break
+
+            return {
+                "ad_id": ad_id,
+                "reason": reason,
+                "parsed": True,
+            }
+
     async def _optional_input(self, locator) -> str | None:
         if await locator.count() == 0:
             return None
@@ -455,42 +496,194 @@ class TelegramAdsClient:
         async with self._lock:
             page = await self._goto(f"/account/ad/{ad_id}")
 
+            # Build update params
+            update_data: dict[str, Any] = {}
             if title is not None:
-                await page.get_by_placeholder("E.g., My first ad").fill(title)
+                update_data["title"] = title
             if text is not None:
-                await page.get_by_placeholder("Enter your ad text").fill(text)
+                update_data["text"] = text
             if url is not None:
-                await page.get_by_placeholder(
-                    "URL of the channel, post or bot you promote"
-                ).fill(url)
+                update_data["url"] = url
             if website_name is not None:
-                await page.get_by_placeholder("Name of the promoted website").fill(
-                    website_name
-                )
-            if show_bot_picture is not None:
-                cb = page.get_by_label("Show bot picture")
-                if show_bot_picture:
-                    await cb.check()
-                else:
-                    await cb.uncheck()
-            if daily_budget is not None:
-                set_daily = page.get_by_text("Set daily limit", exact=False)
-                if await set_daily.count() > 0 and await set_daily.first.is_visible():
-                    await set_daily.first.click()
-                await page.get_by_placeholder("0.00").nth(1).fill(str(daily_budget))
+                update_data["website_name"] = website_name
             if daily_views_limit is not None:
-                await page.get_by_role("radio", name=str(daily_views_limit)).check()
+                update_data["daily_views_limit"] = daily_views_limit
             if status is not None:
-                await page.get_by_role("radio", name=status).check()
+                update_data["status"] = status
 
-            await page.get_by_role("button", name="Save Changes").click()
-            await page.wait_for_url(re.compile(rf"/account/ad/{ad_id}"), timeout=10_000)
+            if not update_data:
+                return {"ok": True, "ad_id": ad_id}
+
+            # Fill via JS with React-compatible setters
+            await page.evaluate(
+                """
+                async (data) => {
+                    const timeout = (ms) => new Promise(r => setTimeout(r, ms));
+                    const qs = (s) => document.querySelector(s);
+
+                    const setInput = (el, val) => {
+                        if (!el) return;
+                        const proto = el.tagName === "TEXTAREA"
+                            ? window.HTMLTextAreaElement.prototype
+                            : window.HTMLInputElement.prototype;
+                        const nativeSetter = Object.getOwnPropertyDescriptor(proto, "value").set;
+                        nativeSetter.call(el, val);
+                        el.dispatchEvent(new Event("input", { bubbles: true }));
+                        el.dispatchEvent(new Event("change", { bubbles: true }));
+                    };
+
+                    if (data.title) setInput(qs('input[name="title"]'), data.title);
+                    if (data.text) setInput(qs('textarea[name="text"]'), data.text);
+                    if (data.url) setInput(qs('input[name="promote_url"]'), data.url);
+                    if (data.website_name) setInput(qs('input[name="website_name"]'), data.website_name);
+
+                    if (data.daily_views_limit) {
+                        const viewsLabel = qs(
+                            'label.pr-radio-button input[name="views_per_user"][value="' + data.daily_views_limit + '"]'
+                        )?.closest("label");
+                        if (viewsLabel) viewsLabel.click();
+                    }
+
+                    if (data.status) {
+                        const sv = data.status === "Active" ? "1" : "0";
+                        const statusLabel = qs(
+                            'label.radio-item input[name="active"][value="' + sv + '"]'
+                        )?.closest("label");
+                        if (statusLabel) statusLabel.click();
+                    }
+
+                    await timeout(500);
+                }
+                """,
+                update_data,
+            )
+
+            await page.wait_for_timeout(300)
+
+            # Click Save Changes
+            await page.evaluate("document.querySelector('button.pr-btn')?.click()")
+            await page.wait_for_timeout(3000)
 
             errors = await self._read_validation_errors(page)
             if errors:
                 return {"ok": False, "errors": errors}
 
             return {"ok": True, "ad_id": ad_id}
+
+    async def archive_ad(self, ad_id: int, *, confirm: bool = False) -> dict[str, Any]:
+        """Archive (delete) an ad via the API directly."""
+        params = {"ad_id": ad_id}
+        if dry := self._dry_or_run("archive_ad", params, confirm=confirm):
+            return dry
+
+        async with self._lock:
+            page = await self._goto("/account")
+            await page.wait_for_selector("table tbody tr", timeout=15_000)
+            await page.wait_for_timeout(500)
+
+            api_url = await page.evaluate("() => (typeof Aj !== 'undefined' && Aj.apiUrl) ? Aj.apiUrl : null")
+            owner_id = await page.evaluate(
+                "() => (typeof Aj !== 'undefined' && Aj.state && Aj.state.ownerId) ? Aj.state.ownerId : null"
+            )
+            if not api_url or not owner_id:
+                return {"ok": False, "error": "Missing apiUrl or owner_id"}
+
+            api_url = api_url.replace("\\/", "/")
+
+            async def _api_call(page, api_url, body):
+                return await page.evaluate(
+                    f"""
+                    async () => {{
+                        const resp = await fetch('{api_url}', {{
+                            method: 'POST',
+                            headers: {{
+                                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                                'X-Requested-With': 'XMLHttpRequest',
+                                'Accept': 'application/json, text/javascript, */*; q=0.01'
+                            }},
+                            body: '{body}',
+                            credentials: 'include'
+                        }});
+                        return await resp.json();
+                    }}
+                """
+                )
+
+            # Step 1: request delete, get confirm_hash
+            step1 = await _api_call(
+                page, api_url, f"owner_id={owner_id}&ad_id={ad_id}&method=deleteAd"
+            )
+            effective_owner_id = owner_id
+            if step1.get("error"):
+                # Ad is active — pause on edit_status page, then retry
+                await self._goto(f"/account/ad/{ad_id}/edit_status")
+                edit_api_url = await page.evaluate("() => (typeof Aj !== 'undefined' && Aj.apiUrl) ? Aj.apiUrl : null")
+                if not edit_api_url:
+                    return {"ok": False, "error": "Missing apiUrl on edit_status page"}
+                edit_api_url = edit_api_url.replace("\\/", "/")
+
+                # Extract owner_id and ad_id from form hidden fields
+                form_ids = await page.evaluate(
+                    """
+                    () => {
+                        const ownerEl = document.querySelector('[name="owner_id"]');
+                        const adEl = document.querySelector('[name="ad_id"]');
+                        return {
+                            owner_id: ownerEl ? ownerEl.value : null,
+                            ad_id: adEl ? adEl.value : null
+                        };
+                    }
+                    """
+                )
+                effective_owner_id = form_ids.get("owner_id") or owner_id
+                effective_ad_id = form_ids.get("ad_id") or ad_id
+
+                pause = await _api_call(
+                    page, edit_api_url, f"owner_id={effective_owner_id}&ad_id={effective_ad_id}&method=editAdStatus&active=0"
+                )
+                if pause.get("error"):
+                    return {"ok": False, "error": f"Could not pause: {pause}"}
+                await page.wait_for_timeout(500)
+
+                # Go back to account and re-extract api_url (owner_id stays from form)
+                page = await self._goto("/account")
+                await page.wait_for_selector("table tbody tr", timeout=15_000)
+                await page.wait_for_timeout(500)
+                api_url = await page.evaluate("() => (typeof Aj !== 'undefined' && Aj.apiUrl) ? Aj.apiUrl : null")
+                if not api_url:
+                    return {"ok": False, "error": "Missing apiUrl after returning to account"}
+                api_url = api_url.replace("\\/", "/")
+
+                step1 = await _api_call(
+                    page, api_url, f"owner_id={effective_owner_id}&ad_id={ad_id}&method=deleteAd"
+                )
+                if step1.get("error"):
+                    import re
+                    match = re.search(r'(\d+)\s*minutes?', step1["error"])
+                    if match:
+                        wait_minutes = int(match.group(1))
+                        for attempt in range(wait_minutes * 6):  # check every 10s
+                            await page.wait_for_timeout(10_000)
+                            step1 = await _api_call(
+                                page, api_url, f"owner_id={effective_owner_id}&ad_id={ad_id}&method=deleteAd"
+                            )
+                            if not step1.get("error"):
+                                break
+                    if step1.get("error"):
+                        return {"ok": False, "error": f"Could not delete after pausing: {step1}"}
+
+            confirm_hash = (step1.get("data", {}) or {}).get("confirm_hash") or step1.get("confirm_hash")
+            if not confirm_hash:
+                return {"ok": False, "error": f"No confirm_hash: {step1}"}
+
+            step2 = await _api_call(
+                page, api_url,
+                f"owner_id={effective_owner_id}&ad_id={ad_id}&method=deleteAd&confirm_hash={confirm_hash}"
+            )
+            if step2.get("error"):
+                return {"ok": False, "error": f"Confirm failed: {step2}"}
+
+            return {"ok": True, "ad_id": ad_id, "action": "archived"}
 
     # ------------------------------------------------------------------ modals
 
@@ -520,8 +713,41 @@ class TelegramAdsClient:
 
         async with self._lock:
             page = await self._goto(f"/account/ad/{ad_id}/edit_status")
-            await page.get_by_role("radio", name=status).check()
-            await page.get_by_role("button", name="Save").click()
+            await page.wait_for_timeout(500)
+
+            api_url = await page.evaluate("() => (typeof Aj !== 'undefined' && Aj.apiUrl) ? Aj.apiUrl : null")
+            owner_id = await page.evaluate(
+                """
+                () => {
+                    const el = document.querySelector('[name="owner_id"]');
+                    return el ? el.value : null;
+                }
+                """
+            )
+            if not api_url or not owner_id:
+                return {"ok": False, "error": "Missing apiUrl or owner_id"}
+            api_url = api_url.replace("\\/", "/")
+
+            active = "1" if status == "Active" else "0"
+            result = await page.evaluate(
+                f"""
+                async () => {{
+                    const resp = await fetch('{api_url}', {{
+                        method: 'POST',
+                        headers: {{
+                            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                            'X-Requested-With': 'XMLHttpRequest',
+                            'Accept': 'application/json, text/javascript, */*; q=0.01'
+                        }},
+                        body: 'owner_id={owner_id}&ad_id={ad_id}&method=editAdStatus&active={active}',
+                        credentials: 'include'
+                    }});
+                    return await resp.json();
+                }}
+                """
+            )
+            if result.get("error"):
+                return {"ok": False, "ad_id": ad_id, "error": result["error"]}
             return {"ok": True, "ad_id": ad_id, "status": status}
 
     async def increase_budget(
@@ -537,8 +763,40 @@ class TelegramAdsClient:
 
         async with self._lock:
             page = await self._goto(f"/account/ad/{ad_id}/edit_budget")
-            await page.locator("form input").first.fill(str(amount))
-            await page.get_by_role("button", name="Add to budget").click()
+            await page.wait_for_timeout(500)
+
+            api_url = await page.evaluate("() => (typeof Aj !== 'undefined' && Aj.apiUrl) ? Aj.apiUrl : null")
+            owner_id = await page.evaluate(
+                """
+                () => {
+                    const el = document.querySelector('[name="owner_id"]');
+                    return el ? el.value : null;
+                }
+                """
+            )
+            if not api_url or not owner_id:
+                return {"ok": False, "error": "Missing apiUrl or owner_id"}
+            api_url = api_url.replace("\\/", "/")
+
+            result = await page.evaluate(
+                f"""
+                async () => {{
+                    const resp = await fetch('{api_url}', {{
+                        method: 'POST',
+                        headers: {{
+                            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                            'X-Requested-With': 'XMLHttpRequest',
+                            'Accept': 'application/json, text/javascript, */*; q=0.01'
+                        }},
+                        body: 'owner_id={owner_id}&ad_id={ad_id}&method=incrAdBudget&amount={amount}&popup=1',
+                        credentials: 'include'
+                    }});
+                    return await resp.json();
+                }}
+                """
+            )
+            if result.get("error"):
+                return {"ok": False, "ad_id": ad_id, "error": result["error"]}
             return {"ok": True, "ad_id": ad_id, "added_ton": amount}
 
     async def set_budget(
@@ -652,48 +910,268 @@ class TelegramAdsClient:
                     clear = page.get_by_text("Clear Draft", exact=True)
                 if await clear.count() > 0 and await clear.first.is_visible():
                     await clear.first.click()
+                    await page.wait_for_load_state("networkidle")
 
-            await page.get_by_role("radio", name=target_type).check()
-            await page.get_by_placeholder("E.g., My first ad").fill(title)
-            await page.get_by_placeholder("Enter your ad text").fill(text)
-            await page.get_by_placeholder(
-                "URL of the channel, post or bot you promote"
-            ).fill(url)
+            # Fill form via JS with React-compatible native setters
+            await page.evaluate(
+                """
+                async (params) => {
+                    const qs = (s) => document.querySelector(s);
+                    const timeout = (ms) => new Promise(r => setTimeout(r, ms));
 
-            if website_name:
-                await page.get_by_placeholder("Name of the promoted website").fill(
-                    website_name
-                )
-            if show_bot_picture:
-                await page.get_by_label("Show bot picture").check()
+                    const setInput = (el, val) => {
+                        if (!el) return;
+                        const nativeSetter = Object.getOwnPropertyDescriptor(
+                            el.tagName === "TEXTAREA"
+                                ? window.HTMLTextAreaElement.prototype
+                                : window.HTMLInputElement.prototype,
+                            "value"
+                        ).set;
+                        nativeSetter.call(el, val);
+                        el.dispatchEvent(new Event("input", { bubbles: true }));
+                        el.dispatchEvent(new Event("change", { bubbles: true }));
+                    };
 
-            await page.get_by_placeholder("0.00").first.fill(str(cpm))
-            await page.get_by_label("Initial budget in Ton").fill(str(initial_budget))
-            await page.get_by_role("radio", name=str(daily_views_limit)).check()
-            await (
-                page.locator("label", has_text="Initial status")
-                .locator("..")
-                .get_by_role("radio", name=status)
-                .check()
+                    // Target type — click visible label
+                    const targetLabel = qs(
+                        'label.pr-radio-tab input[name="target_type"][value="' + params.target_type + '"]'
+                    )?.closest("label");
+                    if (targetLabel) targetLabel.click();
+                    await timeout(800);
+
+                    // Bot picture toggle
+                    if (params.show_bot_picture && params.target_type === "bots") {
+                        const pic = qs('input[name="picture"]');
+                        if (pic && !pic.checked) {
+                            pic.checked = true;
+                            pic.dispatchEvent(new Event("change", { bubbles: true }));
+                        }
+                    }
+
+                    // Text fields
+                    setInput(qs('input[name="title"]'), params.title);
+                    setInput(qs('textarea[name="text"]'), params.text);
+                    setInput(qs('input[name="promote_url"]'), params.url);
+                    if (params.website_name) setInput(qs('input[name="website_name"]'), params.website_name);
+
+                    await timeout(100);
+
+                    // CPM & Budget
+                    setInput(qs('input[name="cpm"]'), String(params.cpm));
+                    setInput(qs('input[name="budget"]'), String(params.initial_budget));
+
+                    await timeout(100);
+
+                    // Daily views — click label
+                    const viewsLabel = qs(
+                        'label.pr-radio-button input[name="views_per_user"][value="' + params.daily_views_limit + '"]'
+                    )?.closest("label");
+                    if (viewsLabel) viewsLabel.click();
+
+                    // Status — click label
+                    const sv = params.status === "Active" ? "1" : "0";
+                    const statusLabel = qs(
+                        'label.radio-item input[name="active"][value="' + sv + '"]'
+                    )?.closest("label");
+                    if (statusLabel) statusLabel.click();
+
+                    // Targets (channels / bots)
+                    if (params.targets?.length) {
+                        const placeholder = params.target_type === "bots"
+                            ? 't.me bot URL'
+                            : 't.me channel URL';
+                        const targetField = qs(
+                            'div[contenteditable="true"][data-placeholder*="' + placeholder + '"]'
+                        );
+                        if (targetField) {
+                            for (const t of params.targets) {
+                                targetField.textContent = t;
+                                targetField.dispatchEvent(new Event("input", { bubbles: true }));
+                                targetField.dispatchEvent(new Event("change", { bubbles: true }));
+                                targetField.dispatchEvent(new KeyboardEvent("keydown", {
+                                    key: "Enter", keyCode: 13, bubbles: true
+                                }));
+                                await timeout(300);
+                            }
+                        }
+                    }
+
+                    await timeout(500);
+
+                    // Terms checkbox
+                    const confirmed = qs('input[name="confirmed"]');
+                    if (confirmed) {
+                        confirmed.checked = true;
+                        confirmed.dispatchEvent(new Event("change", { bubbles: true }));
+                    }
+
+                    await timeout(500);
+
+                    // Return button state
+                    const btn = qs('button.create-new-ad-btn');
+                    return { btn_exists: !!btn, btn_disabled: btn?.disabled };
+                }
+                """,
+                {
+                    "target_type": target_type,
+                    "title": title,
+                    "text": text,
+                    "url": url,
+                    "website_name": website_name,
+                    "cpm": cpm,
+                    "initial_budget": initial_budget,
+                    "daily_views_limit": daily_views_limit,
+                    "status": status,
+                    "targets": targets or [],
+                    "show_bot_picture": show_bot_picture,
+                },
             )
 
-            if targets:
-                await self._add_targets(page, target_type, targets)
+            await page.wait_for_timeout(500)
 
-            await page.get_by_label(
-                "I have read and agree with Terms of Service"
-            ).check()
-            await page.get_by_role("button", name="Create Ad").click()
+            # Click submit — form may use AJAX
+            await page.evaluate("document.querySelector('button.create-new-ad-btn')?.click()")
 
-            await page.wait_for_url(re.compile(r"/account/ad/\d+"), timeout=15_000)
-            match = _AD_ID_RE.search(page.url)
-            new_id = int(match.group(1)) if match else None
+            # Wait for URL to change to /account/ad/<id> (AJAX redirect)
+            for _ in range(40):
+                await page.wait_for_timeout(500)
+                match = _AD_ID_RE.search(page.url)
+                if match:
+                    new_id = int(match.group(1))
+                    return {"ok": True, "ad_id": new_id, "title": title}
+                # Check for errors on page
+                errors = await self._read_validation_errors(page)
+                if errors:
+                    return {"ok": False, "errors": errors}
 
-            errors = await self._read_validation_errors(page)
-            if errors:
-                return {"ok": False, "errors": errors}
+            return {"ok": False, "errors": [f"Timeout waiting for ad creation. URL: {page.url}"]}
 
-            return {"ok": True, "ad_id": new_id, "title": title}
+    async def check_bots_targets(self, bot_usernames: list[str]) -> list[dict[str, Any]]:
+        """Check which bots are valid targets (1000+ daily users). Creates a draft ad, tests each bot, then clears draft."""
+        async with self._lock:
+            page = await self._goto("/account/ad/new")
+
+            # Clear any existing draft
+            clear = page.get_by_role("link", name="Clear Draft")
+            if await clear.count() == 0:
+                clear = page.get_by_text("Clear Draft", exact=True)
+            if await clear.count() > 0 and await clear.first.is_visible():
+                await clear.first.click()
+                await page.wait_for_load_state("networkidle")
+
+            # Switch to bots tab
+            await page.evaluate(
+                """
+                () => {
+                    const label = document.querySelector('label.pr-radio-tab input[name="target_type"][value="bots"]')?.closest("label");
+                    if (label) label.click();
+                }
+            """
+            )
+            await page.wait_for_timeout(500)
+
+            # Fill dummy required fields so form is valid
+            await page.evaluate(
+                """
+                () => {
+                    const setInput = (el, val) => {
+                        if (!el) return;
+                        const proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+                        const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+                        nativeSetter.call(el, val);
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                    };
+                    setInput(document.querySelector('input[name="title"]'), 'Test');
+                    setInput(document.querySelector('textarea[name="text"]'), 'Test ad for checking bots');
+                    setInput(document.querySelector('input[name="promote_url"]'), 't.me/kalpa_ai_bot');
+                    setInput(document.querySelector('input[name="cpm"]'), '0.13');
+                    setInput(document.querySelector('input[name="budget"]'), '1');
+                }
+            """
+            )
+            await page.wait_for_timeout(300)
+
+            results: list[dict[str, Any]] = []
+            for bot in bot_usernames:
+                # Clear target field using Playwright's built-in locator
+                target_field = page.locator('div[contenteditable="true"][data-placeholder*="t.me bot URL"]')
+                if await target_field.count() == 0:
+                    target_field = page.get_by_placeholder("t.me bot URL")
+                if await target_field.count() > 0:
+                    await target_field.first.click()
+                    await target_field.first.fill("")
+                    await page.wait_for_timeout(200)
+
+                    # Fill bot URL properly like _add_targets does
+                    await target_field.first.fill(bot)
+                    await target_field.first.press("Enter")
+                    await page.wait_for_timeout(500)
+
+                # Try to submit and check errors
+                await page.evaluate("document.querySelector('button.create-new-ad-btn')?.click()")
+                await page.wait_for_timeout(1000)
+
+                errors = await self._read_validation_errors(page)
+                if errors:
+                    error_text = " ".join(errors)
+                    if "1000+ daily users" in error_text or "must have" in error_text:
+                        results.append({"bot": bot, "valid": False, "reason": "less than 1000 daily users"})
+                    elif "not found" in error_text.lower() or "choose specific" in error_text.lower():
+                        results.append({"bot": bot, "valid": False, "reason": "bot not found"})
+                    else:
+                        results.append({"bot": bot, "valid": False, "reason": error_text[:200]})
+                else:
+                    # Bot is valid — check URL for ad ID
+                    match = _AD_ID_RE.search(page.url)
+                    if match:
+                        results.append({"bot": bot, "valid": True, "ad_id": int(match.group(1))})
+                    else:
+                        results.append({"bot": bot, "valid": True})
+
+                # Go back to new ad page if we were redirected
+                if "/account/ad/" in page.url and re.search(r"/account/ad/\d+", page.url):
+                    page = await self._goto("/account/ad/new")
+                    # Re-setup bots tab and dummy fields
+                    await page.evaluate(
+                        """
+                        () => {
+                            const label = document.querySelector('label.pr-radio-tab input[name="target_type"][value="bots"]')?.closest("label");
+                            if (label) label.click();
+                        }
+                    """
+                    )
+                    await page.wait_for_timeout(500)
+                    await page.evaluate(
+                        """
+                        () => {
+                            const setInput = (el, val) => {
+                                if (!el) return;
+                                const proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+                                const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+                                nativeSetter.call(el, val);
+                                el.dispatchEvent(new Event('input', { bubbles: true }));
+                                el.dispatchEvent(new Event('change', { bubbles: true }));
+                            };
+                            setInput(document.querySelector('input[name="title"]'), 'Test');
+                            setInput(document.querySelector('textarea[name="text"]'), 'Test ad for checking bots');
+                            setInput(document.querySelector('input[name="promote_url"]'), 't.me/kalpa_ai_bot');
+                            setInput(document.querySelector('input[name="cpm"]'), '0.13');
+                            setInput(document.querySelector('input[name="budget"]'), '1');
+                        }
+                    """
+                    )
+                    await page.wait_for_timeout(300)
+
+            # Clear draft at the end
+            clear = page.get_by_role("link", name="Clear Draft")
+            if await clear.count() == 0:
+                clear = page.get_by_text("Clear Draft", exact=True)
+            if await clear.count() > 0 and await clear.first.is_visible():
+                await clear.first.click()
+                await page.wait_for_load_state("networkidle")
+
+            return results
 
     async def _add_targets(
         self, page: Page, target_type: TargetType, targets: list[str]
@@ -706,8 +1184,11 @@ class TelegramAdsClient:
         placeholder = placeholders[target_type]
         field = page.get_by_placeholder(placeholder)
         if await field.count() == 0:
+            field = page.locator(f"div[contenteditable='true'][data-placeholder*='{placeholder.split()[0]}']")
+        if await field.count() == 0:
             field = page.locator(f"input[placeholder*='{placeholder.split()[0]}']")
         for target in targets:
+            await field.first.click()
             await field.first.fill(target)
             await field.first.press("Enter")
 

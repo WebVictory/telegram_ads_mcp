@@ -23,9 +23,9 @@ def main() -> None:
         input("Then press Enter here to save the session...")
         if "choose_account" in page.url:
             print("WARNING: still on choose_account — pick an account first, then re-run.")
+        ensure_secure_file(auth_path)
         context.storage_state(path=str(auth_path))
         browser.close()
-    ensure_secure_file(auth_path)
     print(f"Session saved to {auth_path}")
 
 

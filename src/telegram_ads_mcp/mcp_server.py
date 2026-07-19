@@ -85,6 +85,15 @@ async def list_ads() -> list[dict]:
 
 
 @mcp.tool(annotations=READ)
+async def get_ad_decline_reason(ad_id: int) -> dict:
+    """Parse decline/rejection reason from a declined ad page."""
+    try:
+        return await (await _get_client()).get_ad_decline_reason(ad_id)
+    except AuthExpiredError as e:
+        raise RuntimeError(str(e)) from e
+
+
+@mcp.tool(annotations=READ)
 async def get_ad_info(ad_id: int) -> dict:
     """Read ad form fields. Targeting chips are read-only for existing ads."""
     try:
@@ -213,6 +222,24 @@ async def create_ad(
             clear_draft=clear_draft,
             confirm=confirm,
         )
+    except AuthExpiredError as e:
+        raise RuntimeError(str(e)) from e
+
+
+@mcp.tool(annotations=WRITE)
+async def check_bots_targets(bot_usernames: list[str]) -> list[dict]:
+    """Check which bot usernames are valid Telegram Ads targets (1000+ daily users). Creates a draft to test each bot, then clears it. No budget spent."""
+    try:
+        return await (await _get_client()).check_bots_targets(bot_usernames)
+    except AuthExpiredError as e:
+        raise RuntimeError(str(e)) from e
+
+
+@mcp.tool(annotations=WRITE)
+async def archive_ad(ad_id: int, confirm: bool = False) -> dict:
+    """Archive (delete) an ad. Requires confirm=True to execute; default is dry-run."""
+    try:
+        return await (await _get_client()).archive_ad(ad_id, confirm=confirm)
     except AuthExpiredError as e:
         raise RuntimeError(str(e)) from e
 
